@@ -1,28 +1,47 @@
 name: Build unsigned IPA
 
-# 手动触发：Actions 页点 Run workflow
+# 手动触发：仓库 Actions 页 -> Build unsigned IPA -> Run workflow
 on:
   workflow_dispatch:
 
 jobs:
   build:
+    # 注意：macos-14 / macos-13 标签已退役，调度会被直接 cancelled，必须用 macos-15 或 macos-26
     runs-on: macos-15
     timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show Xcode
-        run: xcodebuild -version
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
 
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      # 若仓库里已放入 MFi 凭据（私有仓库才建议提交），这里做一次校验
+      # 可选：若仓库 Secrets 里配了 MFI_CERT_P7B_B64 / MFI_KEY_PK8_B64，
+      # 就在这里落地成 Reloc/Resources/MFi/{certificate.p7b,identity.pk8}。
+      # 不配也不会失败，只是装到手机后「开始定位」按钮会是灰色（缺 MFi-v3 凭据）。
+      - name: Inject MFi credentials from secrets (optional)
+        env:
+          MFI_CERT_B64: ${{ secrets.MFI_CERT_P7B_B64 }}
+          MFI_KEY_B64: ${{ secrets.MFI_KEY_PK8_B64 }}
+        run: |
+          if [ -n "$MFI_CERT_B64" ] && [ -n "$MFI_KEY_B64" ]; then
+            mkdir -p Reloc/Resources/MFi
+            printf '%s' "$MFI_CERT_B64" | base64 -d > Reloc/Resources/MFi/certificate.p7b
+            printf '%s' "$MFI_KEY_B64"  | base64 -d > Reloc/Resources/MFi/identity.pk8
+            echo "MFi credentials injected from secrets."
+          else
+            echo "No MFi secrets configured."
+          fi
+
       - name: Check MFi credentials
         run: |
           if [ -f Reloc/Resources/MFi/certificate.p7b ] && [ -f Reloc/Resources/MFi/identity.pk8 ]; then
-            echo "MFi credentials present: YES"
+            echo "MFi credentials present: YES ($(wc -c < Reloc/Resources/MFi/certificate.p7b) / $(wc -c < Reloc/Resources/MFi/identity.pk8) bytes)"
           else
             echo "MFi credentials present: NO  <-- 装到手机后定位按钮会是灰色"
           fi
@@ -32,6 +51,7 @@ jobs:
 
       - name: Build (unsigned)
         run: |
+          set -o pipefail
           xcodebuild build \
             -project Reloc.xcodeproj \
             -scheme Reloc \
@@ -41,7 +61,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS=""
+            CODE_SIGN_ENTITLEMENTS="" | tee build.log
+          echo "---- tail of build log ----"
+          tail -n 15 build.log
 
       - name: Package Payload -> ipa
         run: |
@@ -49,6 +71,9 @@ jobs:
           ditto build/DerivedData/Build/Products/Release-iphoneos/Reloc.app build/Payload/Reloc.app
           cd build && zip -qry Reloc-unsigned.ipa Payload
           ls -lh Reloc-unsigned.ipa
+          shasum -a 256 Reloc-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/Reloc.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" Payload/Reloc.app/Info.plist
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -56,3 +81,4 @@ jobs:
           name: Reloc-unsigned-ipa
           path: build/Reloc-unsigned.ipa
           if-no-files-found: error
+          retention-days: 14
